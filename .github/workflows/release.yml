@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve plugin version
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            case "$tag" in
+              v[0-9]*) ;;
+              *)
+                echo "::error::Tag must look like vMAJOR.MINOR.PATCH (got '$tag')"
+                exit 1
+                ;;
+            esac
+            version="${tag#v}"
+            echo "Using tag version $version"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            if [ -z "$version" ]; then
+              echo "::error::Could not read workspace version from Cargo.toml"
+              exit 1
+            fi
+            echo "Using Cargo.toml version $version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: Build for macOS arm64
+    needs: verify
+    runs-on: macos-15
+    env:
+      PLUGIN_VERSION: ${{ needs.verify.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run agc-core tests
+        run: cargo test -p agc-core
+
+      - name: Run obs-filter layout tests
+        run: cargo test -p obs-filter
+
+      - name: Run clippy
+        run: cargo clippy -p obs-filter --all-targets --target aarch64-apple-darwin -- -D warnings
+
+      - name: Package
+        run: ./build-aux/package-macos.sh
+
+      - name: Check architecture
+        run: file dist/obs-plugin_auto-gain-control.plugin/Contents/MacOS/obs-plugin_auto-gain-control | grep arm64
+
+      - name: Create release archive
+        run: ditto -c -k --sequesterRsrc --keepParent dist/obs-plugin_auto-gain-control.plugin dist/obs-plugin_auto-gain-control-macos-arm64.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-release
+          path: dist/obs-plugin_auto-gain-control-macos-arm64.zip
+          if-no-files-found: error
+
+  windows:
+    name: Build for Windows x64
+    needs: verify
+    runs-on: windows-2022
+    env:
+      PLUGIN_VERSION: ${{ needs.verify.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run agc-core tests
+        run: cargo test -p agc-core
+
+      - name: Run obs-filter layout tests
+        run: cargo test -p obs-filter
+
+      - name: Run clippy
+        run: cargo clippy -p obs-filter --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Build release DLL
+        run: cargo build -p obs-filter --release --target x86_64-pc-windows-msvc
+
+      - name: Package
+        run: ./build-aux/package-windows.ps1 -Configuration Release -SkipBuild
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist/obs-plugin_auto-gain-control-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [macos, windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-release'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -l
+          sha256sum ./*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update release
+        run: |
+          set -euo pipefail
+          cd release-assets
+          tag="${GITHUB_REF_NAME}"
+          prerelease_args=()
+          if [[ "$tag" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; uploading assets"
+            gh release upload "$tag" ./* --clobber
+          else
+            gh release create "$tag" ./* \
+              --verify-tag \
+              --generate-notes \
+              --title "$tag" \
+              "${prerelease_args[@]}"
+          fi
