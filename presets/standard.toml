@@ -1,0 +1,31 @@
+schema_version = 1
+name = "標準"
+description = "目標 -18 dBFS RMS、最大 +20 dB、カット -12 dB、コンプ・リミッター内蔵の標準設定"
+created = "2026-12-23"
+
+[agc]
+target_dbfs = -18.0
+max_gain_db = 20.0
+min_gain_db = -12.0
+attack_ms = 10.0
+release_ms = 300.0
+silence_threshold_dbfs = -50.0
+hold_ms = 250.0
+
+[compressor]
+enabled = true
+threshold_offset_db = 6.0
+ratio = 2.5
+attack_ms = 10.0
+release_ms = 150.0
+knee_db = 6.0
+mix_percent = 100.0
+
+[limiter]
+enabled = true
+ceiling_dbfs = -3.0
+release_ms = 60.0
+
+[reference]
+# 本プラグインでは適用しない（OBS 標準リミッターの参考値）
+limiter = { threshold_db = -1.0, release_ms = 60.0 }
